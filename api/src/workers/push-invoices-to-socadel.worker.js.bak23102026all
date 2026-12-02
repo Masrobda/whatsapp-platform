@@ -1,0 +1,97 @@
+// src/workers/push-invoices-to-socadel.worker.js
+const { query } = require('../config/database');
+const axios = require('axios');
+const logger = require('../utils/logger');
+
+const SOCADEL_URL = process.env.SOCADEL_INVOICES_URL || 'https://factures.camlight.cm/api/receive_invoices.php';
+const API_KEY = process.env.INTERNAL_API_KEY;
+const BATCH_SIZE = 500;
+
+async function pushInvoicesToSocadel() {
+  logger.info('[PUSH] Démarrage envoi de TOUTE la base vers SOCADEL');
+
+  try {
+    // 1. Récupérer le nombre total de factures à envoyer
+    const countResult = await query('SELECT COUNT(*) AS total FROM mysql_invoices_all');
+    const totalRecords = parseInt(countResult.rows[0].total, 10);
+
+    if (totalRecords === 0) {
+      logger.info('[PUSH] Aucune facture présente dans la base');
+      return { success: true, pushed: 0 };
+    }
+
+    logger.info(`[PUSH] ${totalRecords} factures au total à envoyer par lots de ${BATCH_SIZE}`);
+
+    let totalInserted = 0;
+    let totalUpdated = 0;
+    let totalFailed = 0;
+    let offset = 0;
+    let lotNumber = 1;
+
+    // 2. Traitement paginé (SQL LIMIT / OFFSET)
+    while (offset < totalRecords) {
+      const result = await query(`
+        SELECT
+          region, division, mrc, agence, categorie, nom_client,
+          contact_ws_status, numero_contrat, numero_facture,
+          montant, unpaid_bills_amount, due_date, lien_pdf,
+          date_creation, cycle, annee, telephone, whatsapp_status
+        FROM mysql_invoices_all
+        ORDER BY id ASC
+        LIMIT $1 OFFSET $2
+      `, [BATCH_SIZE, offset]);
+
+      const batch = result.rows;
+
+      if (batch.length === 0) break;
+
+      try {
+        const response = await axios.post(
+          SOCADEL_URL,
+          { invoices: batch },
+          {
+            headers: {
+              'X-API-Key': API_KEY,
+              'Content-Type': 'application/json',
+            },
+            timeout: 90000, // 90s de marge pour les requêtes lourdes
+          }
+        );
+
+        const data = response.data || {};
+        totalInserted += data.inserted || 0;
+        totalUpdated  += data.updated  || 0;
+        totalFailed   += data.failed   || 0;
+
+        logger.info(
+          `[PUSH] Lot ${lotNumber} (${offset + batch.length}/${totalRecords}) : ` +
+          `${data.inserted || 0} insérées, ${data.updated || 0} mises à jour, ${data.failed || 0} échecs`
+        );
+      } catch (err) {
+        logger.error(`[PUSH] Erreur lot ${lotNumber}: ${err.message}`);
+        if (err.response) {
+          logger.error(`[PUSH] Réponse HTTP ${err.response.status}: ${JSON.stringify(err.response.data).substring(0, 300)}`);
+        }
+      }
+
+      offset += BATCH_SIZE;
+      lotNumber++;
+    }
+
+    logger.info(`[PUSH] Traitement global terminé : ${totalInserted} insérées, ${totalUpdated} mises à jour, ${totalFailed} échecs`);
+    return { success: true, inserted: totalInserted, updated: totalUpdated, failed: totalFailed };
+
+  } catch (err) {
+    logger.error('[PUSH] Erreur globale:', err.message);
+    return { success: false, error: err.message };
+  }
+}
+
+// Exécution directe
+if (require.main === module) {
+  pushInvoicesToSocadel()
+    .then(() => process.exit(0))
+    .catch(() => process.exit(1));
+}
+
+module.exports = { pushInvoicesToSocadel };
